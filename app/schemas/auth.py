@@ -21,6 +21,11 @@ class RefreshRequest(BaseModel):
     refresh_token: str
 
 
+class GoogleLoginRequest(BaseModel):
+    id_token: str
+    organization_name: str | None = Field(default=None, min_length=2, max_length=255)
+
+
 class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str

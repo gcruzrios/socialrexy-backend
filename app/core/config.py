@@ -48,6 +48,21 @@ class Settings(BaseSettings):
     meta_app_id: str = ""
     meta_app_secret: str = ""
 
+    # Google Sign-In. Two flows share these credentials:
+    #  - POST /auth/google: frontend verifies the user via Google Identity
+    #    Services and posts the resulting ID token, which we validate against
+    #    google_client_id.
+    #  - GET /auth/google/authorize + /auth/google/callback: backend-driven
+    #    redirect flow, which also needs google_client_secret to exchange the
+    #    Google auth code for tokens. public_api_base_url must be this API's
+    #    own externally-reachable origin -- Google redirects the browser back
+    #    to "{public_api_base_url}/api/v1/auth/google/callback", which must be
+    #    registered as an Authorized redirect URI on the OAuth client.
+    # Endpoints return 501 until google_client_id is set.
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    public_api_base_url: str = "http://localhost:8000"
+
     @property
     def database_url(self) -> str:
         """Runtime connection used by the API -- the restricted `rexy_app` role."""
