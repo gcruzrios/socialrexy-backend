@@ -21,6 +21,29 @@ class MetaConnectionHealthOut(ORMModel):
     last_refreshed_at: datetime | None
 
 
+class MetaPageOut(ORMModel):
+    """A Facebook Page discovered during the OAuth callback. No token."""
+
+    external_page_id: str
+    name: str
+    category: str | None = None
+    picture_url: str | None = None
+    has_linked_instagram: bool = False
+    instagram_account_id: str | None = None
+    instagram_username: str | None = None
+
+
+class MetaCallbackResult(ORMModel):
+    """Summary returned by GET /meta/callback when no frontend redirect is set."""
+
+    connection_id: uuid.UUID
+    external_user_id: str
+    external_user_name: str | None = None
+    scopes: list[str]
+    token_expires_at: datetime | None = None
+    pages: list[MetaPageOut]
+
+
 class SocialAccountOut(ORMModel):
     id: uuid.UUID
     connection_id: uuid.UUID

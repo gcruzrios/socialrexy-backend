@@ -44,6 +44,11 @@ class SocialAccount(TenantMixin, UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     platform: Mapped[str] = mapped_column(String(32), nullable=False)
     external_account_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Per-Page (Page/IG account) access token from GET /me/accounts. AES-256
+    # encrypted at rest by app/services/encryption.py before write, same as
+    # SocialConnection.encrypted_access_token -- never returned to the
+    # frontend. Nullable: a Page the user administers may not grant a token.
+    encrypted_access_token: Mapped[str | None] = mapped_column(String(4096), nullable=True)
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     username: Mapped[str | None] = mapped_column(String(255), nullable=True)
     account_type: Mapped[str | None] = mapped_column(String(64), nullable=True)

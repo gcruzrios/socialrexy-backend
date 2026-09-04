@@ -1,21 +1,31 @@
 import secrets
-import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.db import get_db
+from app.core.db import get_db, set_tenant_context
 from app.core.deps import OrgContext, require_permission
 from app.models.enums import MetaConnectionStatus
 from app.models.oauth import DataDeletionRequest, OAuthState
-from app.models.social import SocialConnection
-from app.schemas.social import MetaConnectStart, MetaConnectionHealthOut
+from app.models.social import SocialAccount, SocialConnection
+from app.schemas.social import (
+    MetaCallbackResult,
+    MetaConnectStart,
+    MetaConnectionHealthOut,
+    MetaPageOut,
+)
+from app.services.encryption import encrypt_token
 from app.services.meta_service import (
+    MetaAPIError,
     MetaAuthService,
     MetaComplianceService,
+    MetaNotConfiguredError,
+    MetaPageService,
     TokenHealthWorker,
     generate_confirmation_code,
 )
@@ -23,10 +33,15 @@ from app.services.meta_service import (
 router = APIRouter(prefix="/meta", tags=["meta"])
 settings = get_settings()
 auth_service = MetaAuthService()
+page_service = MetaPageService()
 compliance_service = MetaComplianceService()
 health_checker = TokenHealthWorker()
 
 STATE_TTL_MINUTES = 10
+
+
+def _callback_redirect_uri() -> str:
+    return f"{settings.public_api_base_url.rstrip('/')}/api/v1/meta/callback"
 
 
 @router.get("/connect", response_model=MetaConnectStart)
@@ -35,25 +50,42 @@ async def meta_connect(
     db: AsyncSession = Depends(get_db),
 ) -> MetaConnectStart:
     state = secrets.token_urlsafe(32)
+    redirect_uri = _callback_redirect_uri()
     db.add(
         OAuthState(
             organization_id=ctx.organization.id,
             user_id=ctx.membership.user_id,
             provider="meta",
             state_token=state,
+            redirect_uri=redirect_uri,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=STATE_TTL_MINUTES),
         )
     )
     await db.flush()
 
-    redirect_uri = "https://app.rexy.local/integrations/meta/callback"  # TODO: source from settings per environment
-    authorize_url = await auth_service.build_authorize_url(state, redirect_uri)
+    try:
+        authorize_url = await auth_service.build_authorize_url(state, redirect_uri)
+    except MetaNotConfiguredError as exc:
+        raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, str(exc)) from exc
     return MetaConnectStart(authorize_url=authorize_url, state=state)
 
 
-@router.get("/callback")
-async def meta_callback(code: str, state: str, db: AsyncSession = Depends(get_db)) -> dict:
-    result = await db.execute(select(OAuthState).where(OAuthState.state_token == state, OAuthState.provider == "meta"))
+@router.get("/callback", response_model=MetaCallbackResult)
+async def meta_callback(
+    state: str,
+    code: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Browser redirect target for Facebook Login. Auth comes from the opaque
+    `state` token (bound to an org + user in /connect), not a JWT -- the
+    browser arrives here without our Authorization header.
+    """
+    result = await db.execute(
+        select(OAuthState).where(OAuthState.state_token == state, OAuthState.provider == "meta")
+    )
     oauth_state = result.scalar_one_or_none()
     if oauth_state is None or oauth_state.consumed_at is not None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid or already-used state")
@@ -63,10 +95,124 @@ async def meta_callback(code: str, state: str, db: AsyncSession = Depends(get_db
     oauth_state.consumed_at = datetime.now(timezone.utc)
     await db.flush()
 
+    if error or not code:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"Meta authorization failed: {error_description or error or 'no code returned'}",
+        )
+    if oauth_state.organization_id is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "OAuth state has no organization context")
+
+    org_id = oauth_state.organization_id
+    # No X-Organization-Id header on a browser redirect, so set the RLS
+    # tenant session variable explicitly before touching tenant tables.
+    await set_tenant_context(db, str(org_id))
+
+    redirect_uri = oauth_state.redirect_uri or _callback_redirect_uri()
     try:
-        await auth_service.exchange_code_for_token(code)
-    except NotImplementedError as exc:
+        bundle = await auth_service.exchange_code_for_token(code, redirect_uri)
+        pages = await page_service.list_pages(bundle.access_token)
+    except MetaNotConfiguredError as exc:
         raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, str(exc)) from exc
+    except MetaAPIError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Meta API error: {exc.detail}") from exc
+
+    now = datetime.now(timezone.utc)
+
+    conn_result = await db.execute(
+        select(SocialConnection).where(
+            SocialConnection.organization_id == org_id,
+            SocialConnection.provider == "meta",
+            SocialConnection.external_user_id == bundle.external_user_id,
+        )
+    )
+    connection = conn_result.scalar_one_or_none()
+    if connection is None:
+        connection = SocialConnection(
+            organization_id=org_id,
+            provider="meta",
+            external_user_id=bundle.external_user_id,
+        )
+        db.add(connection)
+    connection.encrypted_access_token = encrypt_token(bundle.access_token)
+    connection.token_expires_at = bundle.expires_at
+    connection.last_refreshed_at = now
+    connection.scopes = bundle.scopes
+    connection.status = MetaConnectionStatus.ACTIVE
+    await db.flush()
+
+    existing_result = await db.execute(
+        select(SocialAccount).where(
+            SocialAccount.organization_id == org_id,
+            SocialAccount.connection_id == connection.id,
+        )
+    )
+    existing_by_ext = {a.external_account_id: a for a in existing_result.scalars().all()}
+
+    seen_ext_ids: set[str] = set()
+    for page in pages:
+        seen_ext_ids.add(page.external_page_id)
+        account = existing_by_ext.get(page.external_page_id)
+        if account is None:
+            account = SocialAccount(
+                organization_id=org_id,
+                connection_id=connection.id,
+                platform="facebook",
+                external_account_id=page.external_page_id,
+            )
+            db.add(account)
+        account.name = page.name
+        account.username = page.instagram_username
+        account.account_type = page.category
+        account.profile_image_url = page.picture_url
+        account.status = "active"
+        account.encrypted_access_token = (
+            encrypt_token(page.access_token) if page.access_token else None
+        )
+        account.metadata_json = {
+            "tasks": page.tasks,
+            "has_linked_instagram": page.has_linked_instagram,
+            "instagram_account_id": page.instagram_account_id,
+            "instagram_username": page.instagram_username,
+        }
+
+    # A Page the user no longer administers: keep the row (publication jobs
+    # may reference it) but mark it revoked so it drops out of pickers.
+    for ext_id, account in existing_by_ext.items():
+        if ext_id not in seen_ext_ids:
+            account.status = "revoked"
+
+    await db.flush()
+
+    if settings.frontend_post_oauth_url:
+        query = urlencode(
+            {
+                "status": "connected",
+                "connection_id": str(connection.id),
+                "pages": len(seen_ext_ids),
+            }
+        )
+        return RedirectResponse(f"{settings.frontend_post_oauth_url}?{query}")
+
+    return MetaCallbackResult(
+        connection_id=connection.id,
+        external_user_id=bundle.external_user_id,
+        external_user_name=bundle.external_user_name,
+        scopes=bundle.scopes,
+        token_expires_at=bundle.expires_at,
+        pages=[
+            MetaPageOut(
+                external_page_id=p.external_page_id,
+                name=p.name,
+                category=p.category,
+                picture_url=p.picture_url,
+                has_linked_instagram=p.has_linked_instagram,
+                instagram_account_id=p.instagram_account_id,
+                instagram_username=p.instagram_username,
+            )
+            for p in pages
+        ],
+    )
 
 
 @router.get("/connections/health", response_model=list[MetaConnectionHealthOut])

@@ -43,10 +43,25 @@ class Settings(BaseSettings):
 
     cors_origins: list[str] = ["http://localhost:5173", "http://localhost:3000"]
 
-    # Meta (Facebook/Instagram) app credentials -- empty until App Review
-    # (§6c) is underway. Endpoints that need these return 501 until then.
+    # Meta (Facebook/Instagram) app credentials. Endpoints that need these
+    # return 501 until they are set.
     meta_app_id: str = ""
     meta_app_secret: str = ""
+    # Graph API version and host used for every Meta call (OAuth exchange,
+    # /me, /me/accounts). Bump the version deliberately -- field shapes and
+    # permission names change between versions.
+    meta_api_version: str = "v19.0"
+    meta_graph_base_url: str = "https://graph.facebook.com"
+    # OAuth scopes requested when a client connects their Facebook account.
+    # pages_show_list -> enumerate Pages the user administers;
+    # pages_read_engagement -> read Page metadata (and later insights);
+    # pages_manage_posts -> publish to a Page (used by the publish path,
+    # not this connect flow); business_management -> Pages owned via a
+    # Business Manager. Comma- or space-separated.
+    meta_oauth_scopes: str = "pages_show_list,pages_read_engagement,pages_manage_posts,business_management"
+    # Optional: where to redirect the browser once /meta/callback finishes.
+    # If empty, the callback returns a JSON summary instead of redirecting.
+    frontend_post_oauth_url: str = ""
 
     # Google Sign-In. Two flows share these credentials:
     #  - POST /auth/google: frontend verifies the user via Google Identity
